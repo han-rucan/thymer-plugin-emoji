@@ -2336,6 +2336,8 @@ class Plugin extends AppPlugin {
 	}
 
 	onUnload() {
+		// Thymer also unloads plugins it never loaded, while installing them.
+		if (!this.listeners) return;
 		for (const [type, fn] of this.listeners) window.removeEventListener(type, fn, { capture: true });
 		clearTimeout(this.timer);
 		this.close();

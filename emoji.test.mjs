@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 
 const src = readFileSync(new URL('./plugin.js', import.meta.url), 'utf8');
 const names =
-	'EMOJI, GROUPS, fold, parseTrigger, buildIndex, search, findExact, gridSections, moveInGrid, loadUsage, recordUse, placePopup, popupRoom, currentText, bestPosition';
+	'EMOJI, GROUPS, fold, parseTrigger, buildIndex, search, findExact, gridSections, moveInGrid, loadUsage, recordUse, placePopup, popupRoom, currentText, bestPosition, Plugin';
 const t = new Function('AppPlugin', `${src}\nreturn { ${names} };`)(class {});
 
 test('dataset', () => {
@@ -110,4 +110,9 @@ test('the filtered grid starts on the best match', () => {
 		assert.equal(sections[s].items[i].char, char);
 	}
 	assert.deepEqual(t.bestPosition(t.gridSections(ix, '', none), undefined), { s: 0, i: 0 });
+});
+
+test('unloading a plugin that never loaded does nothing', () => {
+	// Thymer does this while installing from a URL.
+	assert.doesNotThrow(() => new t.Plugin().onUnload());
 });

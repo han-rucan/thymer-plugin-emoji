@@ -2,7 +2,7 @@
   "id": "han-rucan.emoji",
   "name": "Emoji",
   "author": "Antonio Ruccia",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "global",
   "description": "Type : and a name, in Italian or English, to insert an emoji. Type :* to browse them all.",
   "files": {
