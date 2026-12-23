@@ -1951,3 +1951,176 @@ const EMOJI = [
 	["🏴󠁧󠁢󠁷󠁬󠁳󠁿",9,"bandiera: Galles","flag: Wales",["wales"],"bandiera gbwls","flag gbwls"],
 ];
 // </emoji-data>
+
+const GRID_COLS = 8;
+const LIST_LIMIT = 8;
+const RECENT_LIMIT = 16;
+const USAGE_KEY = 'han-rucan.emoji.usage';
+
+// ---------------------------------------------------------------------------
+// Finding emoji
+// ---------------------------------------------------------------------------
+
+/**
+ * Text as it is compared: lower case, no accents, `_` and `-` after a letter as spaces.
+ * @param {string} s
+ */
+function fold(s) {
+	return s
+		.normalize('NFD')
+		.replace(/\p{M}/gu, '')
+		.toLowerCase()
+		.replace(/’/g, "'")
+		.replace(/(?<=[\p{L}\p{N}])[_\s-]+/gu, ' ')
+		.trim();
+}
+
+/**
+ * What the text before the caret asks for. `length` counts the characters to
+ * replace, the colon included.
+ * @param {string} before
+ * @returns {{mode: 'list'|'grid'|'exact', query: string, length: number}|null}
+ */
+function parseTrigger(before) {
+	const m = /(?:^|[\s([{])(:(\*?)([\p{L}\p{M}\p{N}_+'’-]*)(:?))$/u.exec(before);
+	if (!m) return null;
+	const [, all, star, query, end] = m;
+	const length = all.length;
+	if (star) return end ? null : { mode: 'grid', query, length };
+	// Times such as ` :30` are not names; `:+1` and `:-1` are.
+	if (!/\p{L}/u.test(query) && !/^[+-]1$/.test(query)) return null;
+	if (end) return { mode: 'exact', query, length };
+	return Array.from(query.normalize('NFC')).length >= 2 ? { mode: 'list', query, length } : null;
+}
+
+/**
+ * @typedef {{char: string, group: number, it: string, en: string, names: string[], tags: string, order: number}} Entry
+ * @param {any[][]} rows
+ * @returns {Entry[]}
+ */
+function buildIndex(rows) {
+	return rows.map(([char, group, it, en, codes, tagsIt, tagsEn], order) => ({
+		char,
+		group,
+		it,
+		en,
+		names: [it, en, ...codes].map(fold),
+		tags: ` ${fold(tagsIt)} ${fold(tagsEn)}`,
+		order,
+	}));
+}
+
+/** How well an entry matches: 0 best, 3 worst, null not at all. */
+function matchLevel(entry, q) {
+	if (entry.names.includes(q)) return 0;
+	if (entry.names.some((n) => n.startsWith(q))) return 1;
+	if (entry.names.some((n) => n.includes(` ${q}`))) return 2;
+	return entry.tags.includes(` ${q}`) ? 3 : null;
+}
+
+/**
+ * @param {Entry[]} index
+ * @param {string} query
+ * @param {Record<string, number>} counts times each emoji was used
+ * @returns {Entry[]}
+ */
+function search(index, query, counts, limit = Infinity) {
+	const q = fold(query);
+	if (!q) return [];
+	const found = [];
+	for (const entry of index) {
+		const level = matchLevel(entry, q);
+		if (level !== null) found.push({ entry, level, used: counts[entry.char] || 0 });
+	}
+	found.sort((a, b) => a.level - b.level || b.used - a.used || a.entry.order - b.entry.order);
+	return found.slice(0, limit).map((f) => f.entry);
+}
+
+/** The entry with exactly this name or shortcode. */
+function findExact(index, name) {
+	const q = fold(name);
+	return index.find((e) => e.names.includes(q)) || null;
+}
+
+// ---------------------------------------------------------------------------
+// Grid and usage
+// ---------------------------------------------------------------------------
+
+/**
+ * @param {Entry[]} index
+ * @param {string} query
+ * @param {{counts: Record<string, number>, recent: string[]}} usage
+ * @returns {{title: string, items: Entry[]}[]}
+ */
+function gridSections(index, query, usage) {
+	const entries = query ? search(index, query, usage.counts) : index;
+	const sections = Object.keys(GROUPS).map((g) => ({ title: GROUPS[g], items: entries.filter((e) => e.group === Number(g)) }));
+	if (!query) {
+		const byChar = new Map(index.map((e) => [e.char, e]));
+		const recent = usage.recent.map((c) => byChar.get(c)).filter(Boolean);
+		sections.unshift({ title: 'Usate di recente', items: recent });
+	}
+	return sections.filter((s) => s.items.length);
+}
+
+/**
+ * Where a key moves the selection. `sizes` is the number of emoji per section.
+ * @param {number[]} sizes
+ * @param {{s: number, i: number}} pos
+ */
+function moveInGrid(sizes, { s, i }, key, cols) {
+	const last = sizes.length - 1;
+	const col = i % cols;
+	const rowStart = (n) => Math.floor((n - 1) / cols) * cols;
+	switch (key) {
+		case 'ArrowLeft':
+			if (i > 0) return { s, i: i - 1 };
+			return s > 0 ? { s: s - 1, i: sizes[s - 1] - 1 } : { s, i };
+		case 'ArrowRight':
+			if (i < sizes[s] - 1) return { s, i: i + 1 };
+			return s < last ? { s: s + 1, i: 0 } : { s, i };
+		case 'ArrowDown':
+			if (i < rowStart(sizes[s])) return { s, i: Math.min(i + cols, sizes[s] - 1) };
+			return s < last ? { s: s + 1, i: Math.min(col, sizes[s + 1] - 1) } : { s, i };
+		case 'ArrowUp':
+			if (i >= cols) return { s, i: i - cols };
+			return s > 0 ? { s: s - 1, i: Math.min(rowStart(sizes[s - 1]) + col, sizes[s - 1] - 1) } : { s, i };
+		case 'PageDown':
+			return s < last ? { s: s + 1, i: 0 } : { s, i };
+		case 'PageUp':
+			return { s: Math.max(0, s - 1), i: 0 };
+		default:
+			return { s, i };
+	}
+}
+
+/** Usage saved on this device; empty when missing, damaged or not readable. */
+function loadUsage(storage) {
+	try {
+		const saved = JSON.parse(storage.getItem(USAGE_KEY));
+		const counts = Object.fromEntries(Object.entries(saved.counts || {}).filter(([, n]) => Number.isFinite(n)));
+		const recent = Array.isArray(saved.recent) ? saved.recent.filter((c) => typeof c === 'string') : [];
+		return { counts, recent };
+	} catch {
+		return { counts: {}, recent: [] };
+	}
+}
+
+function recordUse(usage, char) {
+	return {
+		counts: { ...usage.counts, [char]: (usage.counts[char] || 0) + 1 },
+		recent: [char, ...usage.recent.filter((c) => c !== char)].slice(0, RECENT_LIMIT),
+	};
+}
+
+/** Below the caret, above it when there is no room, always inside the window. */
+function placePopup(caret, size, view) {
+	const GAP = 4;
+	const EDGE = 8;
+	const below = caret.bottom + GAP;
+	const top = below + size.h + EDGE <= view.h ? below : caret.top - GAP - size.h;
+	return {
+		left: Math.max(EDGE, Math.min(caret.left, view.w - size.w - EDGE)),
+		top: Math.max(EDGE, Math.min(top, view.h - size.h - EDGE)),
+	};
+}

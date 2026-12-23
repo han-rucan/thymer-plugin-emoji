@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 const src = readFileSync(new URL('./plugin.js', import.meta.url), 'utf8');
-const names = 'EMOJI, GROUPS';
+const names =
+	'EMOJI, GROUPS, fold, parseTrigger, buildIndex, search, findExact, gridSections, moveInGrid, loadUsage, recordUse, placePopup';
 const t = new Function('AppPlugin', `${src}\nreturn { ${names} };`)(class {});
 
 test('dataset', () => {
@@ -15,4 +16,68 @@ test('dataset', () => {
 	assert.ok(t.EMOJI.length > 1900);
 	assert.ok(t.EMOJI.every((r) => t.GROUPS[r[1]]));
 	assert.equal(new Set(t.EMOJI.map((r) => r[0])).size, t.EMOJI.length);
+});
+
+test('trigger', () => {
+	const p = t.parseTrigger;
+	assert.deepEqual(p(':ra'), { mode: 'list', query: 'ra', length: 3 });
+	assert.deepEqual(p('🚀 ciao (:raz'), { mode: 'list', query: 'raz', length: 4 });
+	assert.deepEqual(p(':+1'), { mode: 'list', query: '+1', length: 3 });
+	assert.deepEqual(p('a :*'), { mode: 'grid', query: '', length: 2 });
+	assert.deepEqual(p(':*cuo'), { mode: 'grid', query: 'cuo', length: 5 });
+	assert.deepEqual(p('ok :rocket:'), { mode: 'exact', query: 'rocket', length: 8 });
+	for (const s of ['', ':', ':r', '10:30', ' :30', ' :30:', 'https://', 'nota: testo', 'a:razzo', ':razzo ', ':-)'])
+		assert.equal(p(s), null, s);
+});
+
+test('search', () => {
+	const ix = t.buildIndex(t.EMOJI);
+	const chars = (q, counts = {}, n = 8) => t.search(ix, q, counts, n).map((e) => e.char);
+	assert.equal(chars('razzo')[0], '🚀');
+	assert.equal(chars('rocket')[0], '🚀');
+	assert.ok(chars('caffè').length > 0);
+	assert.deepEqual(chars('CAFFE'), chars('caffè'));
+	assert.ok(chars('cuore_ro').includes('❤️'));
+	assert.equal(chars('cuore').length, 8);
+	assert.equal(chars('cuore', { '💙': 5 })[0], '💙');
+	assert.ok(chars('spazio', {}, Infinity).includes('🚀'));
+	assert.deepEqual(chars('zzqx'), []);
+	assert.equal(t.findExact(ix, 'thumbsup').char, '👍');
+	assert.equal(t.findExact(ix, 'cuore_rosso').char, '❤️');
+	assert.equal(t.findExact(ix, 'raz'), null);
+});
+
+test('grid movement', () => {
+	const m = (s, i, key) => t.moveInGrid([10, 3], { s, i }, key, 8);
+	assert.deepEqual(m(0, 0, 'ArrowLeft'), { s: 0, i: 0 });
+	assert.deepEqual(m(0, 9, 'ArrowRight'), { s: 1, i: 0 });
+	assert.deepEqual(m(0, 5, 'ArrowDown'), { s: 0, i: 9 });
+	assert.deepEqual(m(0, 9, 'ArrowDown'), { s: 1, i: 1 });
+	assert.deepEqual(m(1, 2, 'ArrowUp'), { s: 0, i: 9 });
+	assert.deepEqual(m(0, 4, 'PageDown'), { s: 1, i: 0 });
+	assert.deepEqual(m(1, 2, 'PageUp'), { s: 0, i: 0 });
+	assert.deepEqual(m(1, 2, 'ArrowRight'), { s: 1, i: 2 });
+});
+
+test('sections and usage', () => {
+	const ix = t.buildIndex(t.EMOJI);
+	const none = { counts: {}, recent: [] };
+	assert.equal(t.gridSections(ix, '', none).length, 9);
+	const used = t.recordUse(t.recordUse(none, '🚀'), '💙');
+	assert.deepEqual(used, { counts: { '🚀': 1, '💙': 1 }, recent: ['💙', '🚀'] });
+	assert.deepEqual(none.recent, []);
+	const first = t.gridSections(ix, '', used)[0];
+	assert.equal(first.title, 'Usate di recente');
+	assert.deepEqual(first.items.map((e) => e.char), ['💙', '🚀']);
+	assert.ok(t.gridSections(ix, 'cuore', used).every((s) => s.items.length && s.title !== 'Usate di recente'));
+	for (const bad of ['{', 'null', '[]', '{"recent":3}'])
+		assert.deepEqual(t.loadUsage({ getItem: () => bad }), none);
+	assert.deepEqual(t.loadUsage({ getItem() { throw new Error('no'); } }), none);
+});
+
+test('popup placement', () => {
+	const f = (left, top) => t.placePopup({ left, top, bottom: top + 20 }, { w: 300, h: 200 }, { w: 1000, h: 800 });
+	assert.deepEqual(f(100, 100), { left: 100, top: 124 });
+	assert.deepEqual(f(900, 100), { left: 692, top: 124 });
+	assert.deepEqual(f(100, 700), { left: 100, top: 496 });
 });
