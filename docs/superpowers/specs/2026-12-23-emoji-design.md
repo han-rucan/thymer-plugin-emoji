@@ -58,3 +58,12 @@ simulata, con cursore corretto e Ctrl+Z funzionante. Se fallisce, si rivede l'ap
 Repo `han-rucan/thymer-plugin-emoji`, stessa struttura degli altri plugin, test con
 `node --test` su attivazione, ricerca, ordinamento e navigazione, prova finale
 nell'app. Pubblicazione solo dopo conferma dell'utente.
+
+## Esito della prova (2026-12-23)
+Metodo scelto: `setRangeText` sul `<textarea id="virtualinput">` di Thymer (nello
+shadowRoot di `#virtualinput-wrapper`) seguito da un evento `input` `insertText`.
+Il textarea contiene solo il testo digitato da quando il cursore è lì. Verificato:
+testo e cursore corretti, testo salvato, un solo Ctrl+Z riporta il testo cercato.
+Se il textarea non contiene tutto il testo cercato (per esempio dopo aver spostato
+il cursore), ripiego: `beforeinput` `deleteContentBackward` per ogni carattere e
+poi inserimento, anch'esso verificato, ma con più passi di Ctrl+Z.

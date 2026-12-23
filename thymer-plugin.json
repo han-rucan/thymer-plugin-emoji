@@ -1,0 +1,14 @@
+{
+  "id": "han-rucan.emoji",
+  "name": "Emoji",
+  "author": "Antonio Ruccia",
+  "version": "1.0.0",
+  "type": "global",
+  "description": "Type : and a name, in Italian or English, to insert an emoji. Type :* to browse them all.",
+  "files": {
+    "config": "plugin.json",
+    "js": "plugin.js"
+  },
+  "homepage": "https://github.com/han-rucan/thymer-plugin-emoji",
+  "license": "MIT"
+}
