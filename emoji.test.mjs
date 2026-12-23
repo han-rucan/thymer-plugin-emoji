@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 
 const src = readFileSync(new URL('./plugin.js', import.meta.url), 'utf8');
 const names =
-	'EMOJI, GROUPS, fold, parseTrigger, buildIndex, search, findExact, gridSections, moveInGrid, loadUsage, recordUse, placePopup';
+	'EMOJI, GROUPS, fold, parseTrigger, buildIndex, search, findExact, gridSections, moveInGrid, loadUsage, recordUse, placePopup, popupRoom, currentText, bestPosition';
 const t = new Function('AppPlugin', `${src}\nreturn { ${names} };`)(class {});
 
 test('dataset', () => {
@@ -80,4 +80,34 @@ test('popup placement', () => {
 	assert.deepEqual(f(100, 100), { left: 100, top: 124 });
 	assert.deepEqual(f(900, 100), { left: 692, top: 124 });
 	assert.deepEqual(f(100, 700), { left: 100, top: 496 });
+});
+
+test('text typed but not drawn yet is taken from the input', () => {
+	const c = t.currentText;
+	assert.equal(c('x :raz', ':raz'), 'x :raz');
+	assert.equal(c('x :ra', ':raz'), 'x :raz'); // one letter behind
+	assert.equal(c('x ', ':raz'), 'x :raz'); // nothing drawn yet
+	assert.equal(c('x :razz', ':raz'), 'x :raz'); // a deletion not drawn yet
+	assert.equal(c('x :raz', ''), 'x :raz'); // caret just placed there
+	assert.equal(c('ciao\u00a0:raz', 'ciao :raz'), 'ciao :raz');
+	assert.equal(c('link :raz', 'a\uFFFC :raz'), 'link :raz');
+});
+
+test('popup height fits the larger side of the caret', () => {
+	assert.equal(t.popupRoom({ top: 100, bottom: 120 }, { h: 800 }), 668);
+	const caret = { left: 50, top: 240, bottom: 264 };
+	const room = t.popupRoom(caret, { h: 473 });
+	const at = t.placePopup(caret, { w: 300, h: room }, { w: 900, h: 473 });
+	assert.ok(at.top + room <= caret.top || at.top >= caret.bottom);
+});
+
+test('the filtered grid starts on the best match', () => {
+	const ix = t.buildIndex(t.EMOJI);
+	const none = { counts: {}, recent: [] };
+	for (const [q, char] of [['sole', '☀️'], ['ok', '🆗'], ['it', '🇮🇹']]) {
+		const sections = t.gridSections(ix, q, none);
+		const { s, i } = t.bestPosition(sections, t.search(ix, q, {}, 1)[0]);
+		assert.equal(sections[s].items[i].char, char);
+	}
+	assert.deepEqual(t.bestPosition(t.gridSections(ix, '', none), undefined), { s: 0, i: 0 });
 });

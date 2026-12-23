@@ -2113,6 +2113,17 @@ function recordUse(usage, char) {
 	};
 }
 
+/** Where an entry sits in the grid; the first cell when there is no entry. */
+function bestPosition(sections, entry) {
+	const s = sections.findIndex((section) => section.items.includes(entry));
+	return s < 0 ? { s: 0, i: 0 } : { s, i: sections[s].items.indexOf(entry) };
+}
+
+/** The tallest popup that leaves the caret line in view, with placePopup's margins. */
+function popupRoom(caret, view) {
+	return Math.max(view.h - caret.bottom, caret.top) - 12;
+}
+
 /** Below the caret, above it when there is no room, always inside the window. */
 function placePopup(caret, size, view) {
 	const GAP = 4;
@@ -2174,6 +2185,21 @@ function textBefore(li, node, offset) {
 }
 
 /**
+ * The text before the caret, given the text drawn there and what Thymer's input
+ * holds: the latest typing, which can be a frame ahead of the drawing.
+ * @param {string} drawn
+ * @param {string} typed
+ */
+function currentText(drawn, typed) {
+	drawn = drawn.replace(/\u00a0/g, ' ');
+	typed = typed.replace(/\u00a0/g, ' ').replace(/^[\s\S]*[\uFFFC\u2205]/, '');
+	if (drawn.endsWith(typed)) return drawn;
+	for (let k = typed.length - 1; k > 0; k--) if (drawn.endsWith(typed.slice(0, k))) return drawn + typed.slice(k);
+	const at = drawn.lastIndexOf(typed); // text deleted but still drawn
+	return at >= 0 ? drawn.slice(0, at + typed.length) : drawn + typed;
+}
+
+/**
  * The caret line, the text before the caret and the caret's box on screen.
  * Thymer draws its own caret, so the text under it is found by hit-testing.
  * @param {Element} root
@@ -2187,8 +2213,9 @@ function readCaret(root) {
 		const rect = caret.getBoundingClientRect();
 		const y = rect.top + rect.height / 2;
 		if (rect.height < 1 || y < line.top || y > line.bottom) continue;
-		const saved = caret.style.pointerEvents;
-		caret.style.pointerEvents = 'none';
+		// Look through the caret, and through the popup if it overlaps the line.
+		const above = [caret, ...document.querySelectorAll('.emoji-popup')].map((node) => ({ node, saved: node.style.pointerEvents }));
+		for (const { node } of above) node.style.pointerEvents = 'none';
 		try {
 			// Right at the end of a line the point can fall outside the text: try both sides.
 			for (const x of [rect.left + 1, rect.left - 1]) {
@@ -2198,7 +2225,7 @@ function readCaret(root) {
 				return { guid: li.getAttribute('data-guid'), before: textBefore(li, hit.node, hit.offset), rect };
 			}
 		} finally {
-			caret.style.pointerEvents = saved;
+			for (const { node, saved } of above) node.style.pointerEvents = saved;
 		}
 	}
 	return null;
@@ -2209,6 +2236,15 @@ function editorInput() {
 	const active = document.activeElement;
 	if (!active || active.id !== 'virtualinput-wrapper') return null;
 	return active.shadowRoot?.querySelector('textarea') || null;
+}
+
+/** The caret as readCaret sees it, with the text brought up to date from the input. */
+function readTyping(root) {
+	const input = editorInput();
+	const caret = input && readCaret(root);
+	if (!caret) return null;
+	const before = currentText(caret.before, input.value.slice(0, input.selectionStart));
+	return { ...caret, before, input };
 }
 
 /** Replace the `old` text right before the caret, as if typed. */
@@ -2240,7 +2276,7 @@ const CSS_TEXT = `
 	border-radius: var(--cmdpal-inline-radius, var(--radius-larger)); box-shadow: var(--cmdpal-inline-shadow, var(--cmdpal-box-shadow));
 }
 .emoji-popup.is-list { width: 340px; }
-.emoji-popup.is-grid { width: 332px; max-height: 320px; }
+.emoji-popup.is-grid { width: 332px; }
 .emoji-popup [data-n] { cursor: pointer; border-radius: var(--radius-normal, 4px); }
 .emoji-popup .is-selected { background: var(--cmdpal-selected-bg-color); color: var(--cmdpal-selected-fg-color); }
 .emoji-popup .emoji-row { display: flex; align-items: center; gap: 10px; padding: 4px 8px; white-space: nowrap; }
@@ -2328,7 +2364,9 @@ class Plugin extends AppPlugin {
 		const typed = this.typed;
 		this.typed = '';
 		const panel = this.ui.getActivePanel();
-		const caret = editorInput() && readCaret((panel && panel.getElement()) || document.body);
+		// Thymer's own menus (@, #, /) come first.
+		const busy = document.body.classList.contains('is-ac-menu-open');
+		const caret = busy ? null : readTyping((panel && panel.getElement()) || document.body);
 		const trigger = caret && parseTrigger(caret.before);
 		if (!trigger) {
 			this.dismissed = null;
@@ -2409,8 +2447,10 @@ class Plugin extends AppPlugin {
 
 		document.body.appendChild(node);
 		this.popup = { node, foot, cells, sections, empty, mode, query, place, anchor, pos: null };
-		if (!empty) this.select({ s: 0, i: 0 }, true);
-		const at = placePopup(anchor, { w: node.offsetWidth, h: node.offsetHeight }, { w: window.innerWidth, h: window.innerHeight });
+		const view = { w: window.innerWidth, h: window.innerHeight };
+		node.style.maxHeight = `${Math.min(320, popupRoom(anchor, view))}px`;
+		if (!empty) this.select(bestPosition(sections, search(this.index, query, this.usage.counts, 1)[0]), true);
+		const at = placePopup(anchor, { w: node.offsetWidth, h: node.offsetHeight }, view);
 		node.style.left = `${at.left}px`;
 		node.style.top = `${at.top}px`;
 	}
@@ -2469,11 +2509,10 @@ class Plugin extends AppPlugin {
 	/** Put the emoji in place of the search text, if that text is still before the caret. */
 	insert(entry) {
 		const panel = this.ui.getActivePanel();
-		const input = editorInput();
-		const caret = input && readCaret((panel && panel.getElement()) || document.body);
+		const caret = readTyping((panel && panel.getElement()) || document.body);
 		const trigger = caret && parseTrigger(caret.before);
 		if (!trigger) return;
-		typeOver(input, caret.before.slice(-trigger.length), entry.char);
+		typeOver(caret.input, caret.before.slice(-trigger.length), entry.char);
 		this.usage = recordUse(this.usage, entry.char);
 		try {
 			window.localStorage.setItem(USAGE_KEY, JSON.stringify(this.usage));

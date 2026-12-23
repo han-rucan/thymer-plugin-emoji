@@ -23,6 +23,7 @@ The `:` counts only at the start of a line or after a space or an open bracket, 
 ## Limits
 
 - No skin tones or custom emoji, and it works in the text of notes, not in titles or properties.
+- Names made only of digits, such as `:100:`, are not converted, so times stay as they are: type `:cento` or use the grid.
 - The kiss smiley `:*` opens the grid: press Esc to keep it.
 - The SDK has no API for the cursor, so the plugin reads it from the page and types through Thymer's own input. A Thymer update could break that; your notes are not affected.
 
