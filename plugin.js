@@ -2124,3 +2124,361 @@ function placePopup(caret, size, view) {
 		top: Math.max(EDGE, Math.min(top, view.h - size.h - EDGE)),
 	};
 }
+
+// ---------------------------------------------------------------------------
+// Editor: where the caret is, and typing in its place
+// ---------------------------------------------------------------------------
+
+const LISTITEM_SELECTOR = '.listitem[data-guid]';
+const CARET_LINE_SELECTOR = '.listitem.listitem-with-caret[data-guid]';
+const CARET_SELECTOR = '.listview-caret-self';
+const CODE_SELECTOR = '[class*="block-codelang"], [class*="block-lang-"], .lineitem-code';
+
+/** @param {Node|null} node */
+function closestLine(node) {
+	const el = node && (node.nodeType === Node.ELEMENT_NODE ? /** @type {Element} */ (node) : node.parentElement);
+	return el ? el.closest(LISTITEM_SELECTOR) : null;
+}
+
+/** Text nodes of this line itself, not of the lines nested in it. */
+function ownTextNodes(li) {
+	const nodes = [];
+	const walker = document.createTreeWalker(li, NodeFilter.SHOW_TEXT);
+	for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+		if (n.parentElement && n.parentElement.closest(LISTITEM_SELECTOR) === li) nodes.push(n);
+	}
+	return nodes;
+}
+
+/** @returns {{node: Node, offset: number}|null} */
+function textPointAt(x, y) {
+	if (document.caretPositionFromPoint) {
+		const p = document.caretPositionFromPoint(x, y);
+		return p ? { node: p.offsetNode, offset: p.offset } : null;
+	}
+	const r = document.caretRangeFromPoint?.(x, y);
+	return r ? { node: r.startContainer, offset: r.startOffset } : null;
+}
+
+/** The line's own text up to a point in it. */
+function textBefore(li, node, offset) {
+	const point = document.createRange();
+	point.setStart(node, offset);
+	let before = '';
+	for (const t of ownTextNodes(li)) {
+		if (t === node) return before + t.data.slice(0, offset);
+		if (point.comparePoint(t, t.length) > 0) break;
+		before += t.data;
+	}
+	return before;
+}
+
+/**
+ * The caret line, the text before the caret and the caret's box on screen.
+ * Thymer draws its own caret, so the text under it is found by hit-testing.
+ * @param {Element} root
+ * @returns {{guid: string, before: string, rect: DOMRect}|null} null when there is no caret, or it is in code
+ */
+function readCaret(root) {
+	const li = root.querySelector(CARET_LINE_SELECTOR);
+	if (!li) return null;
+	const line = li.getBoundingClientRect();
+	for (const caret of root.querySelectorAll(CARET_SELECTOR)) {
+		const rect = caret.getBoundingClientRect();
+		const y = rect.top + rect.height / 2;
+		if (rect.height < 1 || y < line.top || y > line.bottom) continue;
+		const saved = caret.style.pointerEvents;
+		caret.style.pointerEvents = 'none';
+		try {
+			// Right at the end of a line the point can fall outside the text: try both sides.
+			for (const x of [rect.left + 1, rect.left - 1]) {
+				const hit = textPointAt(x, y);
+				if (!hit || hit.node.nodeType !== Node.TEXT_NODE || closestLine(hit.node) !== li) continue;
+				if (hit.node.parentElement.closest(CODE_SELECTOR)) return null;
+				return { guid: li.getAttribute('data-guid'), before: textBefore(li, hit.node, hit.offset), rect };
+			}
+		} finally {
+			caret.style.pointerEvents = saved;
+		}
+	}
+	return null;
+}
+
+/** The hidden textarea Thymer types into, when the editor has the focus. */
+function editorInput() {
+	const active = document.activeElement;
+	if (!active || active.id !== 'virtualinput-wrapper') return null;
+	return active.shadowRoot?.querySelector('textarea') || null;
+}
+
+/** Replace the `old` text right before the caret, as if typed. */
+function typeOver(input, old, text) {
+	const send = (type, inputType, data) => input.dispatchEvent(new InputEvent(type, { inputType, data, bubbles: true, cancelable: true }));
+	let end = input.selectionStart;
+	let start = end - old.length;
+	if (start < 0 || input.value.slice(start, end) !== old) {
+		// The textarea only holds what was typed since the caret got there: delete the rest by key.
+		for (let i = Array.from(old.normalize('NFC')).length; i > 0; i--) send('beforeinput', 'deleteContentBackward', null);
+		start = end = input.selectionStart;
+	}
+	input.setRangeText(text, start, end, 'end');
+	send('input', 'insertText', text);
+}
+
+// ---------------------------------------------------------------------------
+// Plugin
+// ---------------------------------------------------------------------------
+
+const GRID_KEYS = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown'];
+
+const CSS_TEXT = `
+.emoji-popup {
+	position: fixed; z-index: 7002; box-sizing: border-box; padding: 5px; overflow: hidden;
+	display: flex; flex-direction: column; user-select: none; font-size: var(--text-size-small, 14px);
+	background: var(--cmdpal-inline-bg-color, var(--cmdpal-bg-color)); color: var(--cmdpal-fg-color);
+	border: 1px solid var(--cmdpal-inline-border-color, var(--cmdpal-border-color));
+	border-radius: var(--cmdpal-inline-radius, var(--radius-larger)); box-shadow: var(--cmdpal-inline-shadow, var(--cmdpal-box-shadow));
+}
+.emoji-popup.is-list { width: 340px; }
+.emoji-popup.is-grid { width: 332px; max-height: 320px; }
+.emoji-popup [data-n] { cursor: pointer; border-radius: var(--radius-normal, 4px); }
+.emoji-popup .is-selected { background: var(--cmdpal-selected-bg-color); color: var(--cmdpal-selected-fg-color); }
+.emoji-popup .emoji-row { display: flex; align-items: center; gap: 10px; padding: 4px 8px; white-space: nowrap; }
+.emoji-popup .emoji-char { font-size: 18px; line-height: 24px; }
+.emoji-popup .emoji-it { overflow: hidden; text-overflow: ellipsis; }
+.emoji-popup .emoji-en { margin-left: auto; opacity: .6; overflow: hidden; text-overflow: ellipsis; max-width: 45%; flex-shrink: 0; }
+.emoji-popup .emoji-scroll { overflow-y: auto; flex: 1; min-height: 0; position: relative; scrollbar-width: thin; }
+.emoji-popup .emoji-title { padding: 6px 6px 2px; opacity: .6; font-size: var(--text-size-xsmall, 12px); }
+.emoji-popup .emoji-cells { display: grid; grid-template-columns: repeat(${GRID_COLS}, 1fr); }
+.emoji-popup .emoji-cells > * { text-align: center; font-size: 22px; line-height: 36px; height: 36px; overflow: hidden; }
+.emoji-popup .emoji-foot { padding: 6px 6px 2px; margin-top: 4px; border-top: 1px solid var(--cmdpal-border-color); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+`;
+
+function el(className, text = '') {
+	const node = document.createElement('div');
+	node.className = className;
+	node.textContent = text;
+	return node;
+}
+
+class Plugin extends AppPlugin {
+	onLoad() {
+		this.index = buildIndex(EMOJI);
+		this.usage = this.readUsage();
+		/** The open popup: its search, its entries in sections, and the selected one. */
+		this.popup = null;
+		/** Where Esc was pressed: that search stays closed until its text goes away. */
+		this.dismissed = null;
+		this.timer = 0;
+		this.typed = '';
+		this.style = document.createElement('style');
+		this.style.textContent = CSS_TEXT;
+		document.head.appendChild(this.style);
+
+		const safely = (fn) => (ev) => {
+			try {
+				fn(ev);
+			} catch (e) {
+				// Never let the popup break typing in the editor.
+				console.error('Emoji plugin', e);
+				this.close();
+			}
+		};
+		const look = () => this.popup && this.schedule('');
+		this.listeners = Object.entries({
+			keydown: safely((ev) => this.handleKey(ev)),
+			input: safely((ev) => !ev.isComposing && this.schedule(ev.inputType || 'insertText')),
+			compositionend: safely(() => this.schedule('insertText')),
+			keyup: safely(look),
+			pointerup: safely(look),
+			pointerdown: safely((ev) => this.popup && !this.popup.node.contains(ev.target) && this.close()),
+			wheel: safely((ev) => this.popup && !this.popup.node.contains(ev.target) && this.close()),
+			resize: safely(() => this.close()),
+		});
+		for (const [type, fn] of this.listeners) window.addEventListener(type, fn, { capture: true, passive: type === 'wheel' });
+		this.refreshSafely = safely(() => this.refresh());
+	}
+
+	onUnload() {
+		for (const [type, fn] of this.listeners) window.removeEventListener(type, fn, { capture: true });
+		clearTimeout(this.timer);
+		this.close();
+		this.style.remove();
+	}
+
+	readUsage() {
+		try {
+			return loadUsage(window.localStorage);
+		} catch {
+			return loadUsage(null);
+		}
+	}
+
+	/** Look at the text once Thymer has drawn it. `typed` is the kind of input, '' for a caret move. */
+	schedule(typed) {
+		this.typed = typed || this.typed;
+		clearTimeout(this.timer);
+		this.timer = setTimeout(this.refreshSafely, 20);
+	}
+
+	/** Open, update or close the popup to match the text before the caret. */
+	refresh() {
+		clearTimeout(this.timer);
+		this.timer = 0;
+		const typed = this.typed;
+		this.typed = '';
+		const panel = this.ui.getActivePanel();
+		const caret = editorInput() && readCaret((panel && panel.getElement()) || document.body);
+		const trigger = caret && parseTrigger(caret.before);
+		if (!trigger) {
+			this.dismissed = null;
+			return this.close();
+		}
+		const place = `${caret.guid}:${caret.before.length - trigger.length}`;
+		if (this.dismissed === place) return this.close();
+		this.dismissed = null;
+		if (trigger.mode === 'exact') {
+			this.close();
+			const entry = typed.startsWith('insert') && findExact(this.index, trigger.query);
+			if (entry) this.insert(entry);
+			return;
+		}
+		// Moving the caret onto old text does not open the popup, only typing does.
+		if (!typed && !this.popup) return;
+		const same = this.popup && this.popup.place === place;
+		if (same && this.popup.mode === trigger.mode && this.popup.query === trigger.query) return;
+		this.show(trigger, place, same ? this.popup.anchor : caret.rect);
+	}
+
+	show({ mode, query }, place, anchor) {
+		this.close();
+		const sections =
+			mode === 'grid'
+				? gridSections(this.index, query, this.usage)
+				: [{ title: '', items: search(this.index, query, this.usage.counts, LIST_LIMIT) }];
+		const empty = !sections.some((s) => s.items.length);
+		if (empty && mode === 'list') return;
+
+		const node = el(`emoji-popup is-${mode}`);
+		const scroll = el('emoji-scroll');
+		const foot = el('emoji-foot');
+		const cells = [];
+		sections.forEach((section, s) => {
+			if (mode === 'grid') scroll.appendChild(el('emoji-title', section.title));
+			const box = el(mode === 'grid' ? 'emoji-cells' : 'emoji-rows');
+			cells.push(
+				section.items.map((entry, i) => {
+					const cell = el(mode === 'grid' ? '' : 'emoji-row', mode === 'grid' ? entry.char : '');
+					if (mode === 'list') cell.append(el('emoji-char', entry.char), el('emoji-it', entry.it), el('emoji-en', entry.en));
+					cell.dataset.n = `${s}:${i}`;
+					box.appendChild(cell);
+					return cell;
+				})
+			);
+			scroll.appendChild(box);
+		});
+		if (empty) scroll.appendChild(el('emoji-title', 'Nessuna emoji trovata'));
+		node.appendChild(scroll);
+		if (mode === 'grid' && !empty) node.appendChild(foot);
+
+		const cellAt = (ev) => {
+			const cell = ev.target instanceof Element && ev.target.closest('[data-n]');
+			if (!cell) return null;
+			const [s, i] = cell.dataset.n.split(':').map(Number);
+			return { s, i };
+		};
+		// Keep the focus, and so the caret, in the note.
+		for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+			node.addEventListener(type, (ev) => {
+				ev.preventDefault();
+				ev.stopPropagation();
+			});
+		}
+		node.addEventListener('mousemove', (ev) => {
+			const at = (ev.movementX || ev.movementY) && cellAt(ev);
+			if (at) this.select(at, false);
+		});
+		node.addEventListener('click', (ev) => {
+			ev.preventDefault();
+			ev.stopPropagation();
+			const at = cellAt(ev);
+			if (!at) return;
+			this.select(at, false);
+			this.accept();
+		});
+
+		document.body.appendChild(node);
+		this.popup = { node, foot, cells, sections, empty, mode, query, place, anchor, pos: null };
+		if (!empty) this.select({ s: 0, i: 0 }, true);
+		const at = placePopup(anchor, { w: node.offsetWidth, h: node.offsetHeight }, { w: window.innerWidth, h: window.innerHeight });
+		node.style.left = `${at.left}px`;
+		node.style.top = `${at.top}px`;
+	}
+
+	select(pos, scroll) {
+		const { cells, sections, foot, pos: old } = this.popup;
+		if (old) cells[old.s][old.i].classList.remove('is-selected');
+		const cell = cells[pos.s][pos.i];
+		cell.classList.add('is-selected');
+		this.popup.pos = pos;
+		const entry = sections[pos.s].items[pos.i];
+		foot.textContent = `${entry.char} ${entry.it} · ${entry.en}`;
+		if (!scroll) return;
+		// The first row brings its category title into view with it.
+		const target = pos.i < GRID_COLS ? cell.parentElement.previousElementSibling || cell : cell;
+		target.scrollIntoView({ block: 'nearest' });
+		cell.scrollIntoView({ block: 'nearest' });
+	}
+
+	close() {
+		if (this.popup) this.popup.node.remove();
+		this.popup = null;
+	}
+
+	handleKey(ev) {
+		if (ev.isComposing || ev.ctrlKey || ev.altKey || ev.metaKey || ev.shiftKey) return;
+		// A key pressed right after a letter acts on the text including that letter.
+		if (this.timer && ['Enter', 'Tab', 'Escape', ...GRID_KEYS].includes(ev.key)) this.refresh();
+		if (!this.popup) return;
+		const { mode, empty, sections, pos, place } = this.popup;
+		if (ev.key === 'Escape') {
+			this.dismissed = place;
+			this.close();
+		} else if (empty) {
+			return;
+		} else if (ev.key === 'Enter' || ev.key === 'Tab') {
+			this.accept();
+		} else if (mode === 'grid' && GRID_KEYS.includes(ev.key)) {
+			this.select(moveInGrid(sections.map((s) => s.items.length), pos, ev.key, GRID_COLS), true);
+		} else if (mode === 'list' && (ev.key === 'ArrowDown' || ev.key === 'ArrowUp')) {
+			const n = sections[0].items.length;
+			this.select({ s: 0, i: (pos.i + (ev.key === 'ArrowDown' ? 1 : n - 1)) % n }, true);
+		} else {
+			return;
+		}
+		ev.preventDefault();
+		ev.stopImmediatePropagation();
+	}
+
+	accept() {
+		const { sections, pos } = this.popup;
+		this.close();
+		this.insert(sections[pos.s].items[pos.i]);
+	}
+
+	/** Put the emoji in place of the search text, if that text is still before the caret. */
+	insert(entry) {
+		const panel = this.ui.getActivePanel();
+		const input = editorInput();
+		const caret = input && readCaret((panel && panel.getElement()) || document.body);
+		const trigger = caret && parseTrigger(caret.before);
+		if (!trigger) return;
+		typeOver(input, caret.before.slice(-trigger.length), entry.char);
+		this.usage = recordUse(this.usage, entry.char);
+		try {
+			window.localStorage.setItem(USAGE_KEY, JSON.stringify(this.usage));
+		} catch {
+			// No storage: recent emoji last until the app is reloaded.
+		}
+	}
+}
