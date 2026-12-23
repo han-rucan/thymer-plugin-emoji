@@ -2251,7 +2251,7 @@ const CSS_TEXT = `
 .emoji-popup .emoji-title { padding: 6px 6px 2px; opacity: .6; font-size: var(--text-size-xsmall, 12px); }
 .emoji-popup .emoji-cells { display: grid; grid-template-columns: repeat(${GRID_COLS}, 1fr); }
 .emoji-popup .emoji-cells > * { text-align: center; font-size: 22px; line-height: 36px; height: 36px; overflow: hidden; }
-.emoji-popup .emoji-foot { padding: 6px 6px 2px; margin-top: 4px; border-top: 1px solid var(--cmdpal-border-color); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.emoji-popup .emoji-foot { flex-shrink: 0; padding: 6px 6px 2px; margin-top: 4px; border-top: 1px solid var(--cmdpal-border-color); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 `;
 
 function el(className, text = '') {
